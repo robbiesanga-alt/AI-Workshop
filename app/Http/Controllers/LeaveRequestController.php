@@ -3,7 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\LeaveRequest;
+use App\Models\LeaveRequestDocument;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 
 class LeaveRequestController extends Controller
 {
@@ -11,7 +13,7 @@ class LeaveRequestController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $leaveRequests = $user->leaveRequests()->latest()->get();
+        $leaveRequests = $user->leaveRequests()->with('documents')->latest()->get();
         $balance = $user->remainingLeaveBalance();
         $packageAmount = $user->leavePackageAmount();
 
@@ -44,10 +46,71 @@ class LeaveRequestController extends Controller
 
     public function store(Request $request)
     {
-        $data = $request->validate([
+        $data = $this->validateLeaveRequestData($request, withDocuments: true);
+
+        $documents = $data['documents'] ?? [];
+        unset($data['documents']);
+
+        $leaveRequest = $request->user()->leaveRequests()->create($data + ['status' => 'pending']);
+
+        foreach ($documents as $file) {
+            $this->storeDocument($leaveRequest, $file);
+        }
+
+        if ($request->wantsJson()) {
+            return response()->json($leaveRequest, 201);
+        }
+
+        return redirect()->route('leave-requests.index')->with('status', 'Leave request submitted.');
+    }
+
+    public function edit(Request $request, LeaveRequest $leaveRequest)
+    {
+        $this->authorizeOwnerEditable($request, $leaveRequest);
+
+        return view('leave-requests.edit', compact('leaveRequest'));
+    }
+
+    /** The employee's own edit of a request that's still awaiting a HOD decision. */
+    public function update(Request $request, LeaveRequest $leaveRequest)
+    {
+        $this->authorizeOwnerEditable($request, $leaveRequest);
+
+        $data = $this->validateLeaveRequestData($request, withDocuments: false);
+
+        $leaveRequest->update($data);
+
+        if ($request->wantsJson()) {
+            return response()->json($leaveRequest);
+        }
+
+        return redirect()->route('leave-requests.index')->with('status', 'Leave request updated.');
+    }
+
+    /** The employee withdraws their own request — kept (not deleted) so the HOD/PS history stays visible. */
+    public function cancel(Request $request, LeaveRequest $leaveRequest)
+    {
+        $this->authorizeOwnerEditable($request, $leaveRequest);
+
+        $leaveRequest->update(['status' => 'cancelled']);
+
+        if ($request->wantsJson()) {
+            return response()->json($leaveRequest);
+        }
+
+        return redirect()->route('leave-requests.index')->with('status', 'Leave request cancelled.');
+    }
+
+    /**
+     * Shared by store() and update() — same field set either way. Document uploads only
+     * apply at creation time; update() has its own dedicated upload endpoint for later additions.
+     */
+    private function validateLeaveRequestData(Request $request, bool $withDocuments): array
+    {
+        $rules = [
             'start_date' => ['required', 'date'],
             'end_date' => ['required', 'date', 'after_or_equal:start_date'],
-            'type' => ['required', 'in:annual,sick,unpaid'],
+            'type' => ['required', 'in:annual,sick,unpaid,compassionate,maternity'],
             'reason' => ['nullable', 'string', 'max:1000'],
             'level' => ['required_if:type,annual', 'nullable', 'integer', 'between:1,12'],
             'package_amount' => ['required_if:type,annual', 'nullable', 'integer', 'in:8000,10000'],
@@ -55,7 +118,14 @@ class LeaveRequestController extends Controller
             'leave_address' => ['required_if:type,annual', 'nullable', 'string', 'max:255'],
             'phone_contact' => ['required_if:type,annual', 'nullable', 'string', 'max:50'],
             'travel_expense_assistance' => ['nullable', 'integer', 'min:0'],
-        ]);
+        ];
+
+        if ($withDocuments) {
+            $rules['documents'] = ['nullable', 'array'];
+            $rules['documents.*'] = ['file', 'mimes:jpg,jpeg,png,pdf', 'max:10240'];
+        }
+
+        $data = $request->validate($rules);
 
         // These fields only apply to annual leave; other types never carry them,
         // regardless of what a non-UI client (e.g. the API) sends.
@@ -66,21 +136,45 @@ class LeaveRequestController extends Controller
             ], null));
         }
 
-        $leaveRequest = $request->user()->leaveRequests()->create($data + ['status' => 'pending']);
-
-        if ($request->wantsJson()) {
-            return response()->json($leaveRequest, 201);
-        }
-
-        return redirect()->route('leave-requests.index')->with('status', 'Leave request submitted.');
+        return $data;
     }
 
-    /** The full application, including whichever review step is next. */
+    /** Attach a supporting document (photo or file) to the employee's own request. */
+    public function uploadDocument(Request $request, LeaveRequest $leaveRequest)
+    {
+        abort_unless($leaveRequest->user_id === $request->user()->id, 403);
+
+        $request->validate([
+            'file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:10240'],
+        ]);
+
+        $document = $this->storeDocument($leaveRequest, $request->file('file'));
+
+        if ($request->wantsJson()) {
+            return response()->json($document, 201);
+        }
+
+        return back()->with('status', 'Document uploaded.');
+    }
+
+    private function storeDocument(LeaveRequest $leaveRequest, UploadedFile $file): LeaveRequestDocument
+    {
+        $path = $file->store('leave-documents', 'public');
+
+        return $leaveRequest->documents()->create([
+            'path' => $path,
+            'original_name' => $file->getClientOriginalName(),
+            'mime_type' => $file->getClientMimeType(),
+            'size' => $file->getSize(),
+        ]);
+    }
+
+    /** The full application, including the HOD decision if one's been made. */
     public function show(Request $request, LeaveRequest $leaveRequest)
     {
         $this->authorizeView($request, $leaveRequest);
 
-        $leaveRequest->load(['user', 'hodReviewer', 'psReviewer']);
+        $leaveRequest->load(['user', 'hodReviewer', 'documents']);
 
         if ($request->wantsJson()) {
             return response()->json($leaveRequest);
@@ -89,12 +183,13 @@ class LeaveRequestController extends Controller
         return view('leave-requests.show', compact('leaveRequest'));
     }
 
-    /** Pending requests from the signed-in manager's direct reports, awaiting HOD recommendation. */
+    /** Pending requests from the signed-in manager's direct reports, awaiting a HOD decision. */
     public function teamIndex(Request $request)
     {
         abort_unless($request->user()->isManager(), 403);
 
-        $leaveRequests = LeaveRequest::whereIn('user_id', $request->user()->employees()->pluck('id'))
+        $leaveRequests = LeaveRequest::with(['user', 'documents'])
+            ->whereIn('user_id', $request->user()->employees()->pluck('id'))
             ->latest()
             ->get();
 
@@ -105,59 +200,24 @@ class LeaveRequestController extends Controller
         return view('leave-requests.team', compact('leaveRequests'));
     }
 
-    /** The HOD's recommendation, which forwards the request on to the Permanent Secretary. */
-    public function recommend(Request $request, LeaveRequest $leaveRequest)
+    /** The HOD's final approve/reject decision — the only review step now. */
+    public function decide(Request $request, LeaveRequest $leaveRequest)
     {
         $this->authorizeManagerFor($request, $leaveRequest);
         abort_unless($leaveRequest->isAwaitingHod(), 409);
 
         $data = $request->validate([
-            'hod_recommended' => ['required', 'boolean'],
+            'decision' => ['required', 'in:approved,rejected'],
             'hod_relief_required' => ['required', 'boolean'],
             'hod_comments' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        $leaveRequest->update($data + [
-            'status' => 'awaiting_ps',
-            'hod_reviewed_by' => $request->user()->id,
-            'hod_reviewed_at' => now(),
-        ]);
-
-        if ($request->wantsJson()) {
-            return response()->json($leaveRequest);
-        }
-
-        return back()->with('status', 'Recommendation submitted and forwarded to the Permanent Secretary.');
-    }
-
-    /** Requests forwarded to the Permanent Secretary for a final decision. */
-    public function psIndex(Request $request)
-    {
-        abort_unless($request->user()->isPermanentSecretary(), 403);
-
-        $leaveRequests = LeaveRequest::whereNotNull('hod_reviewed_at')->latest()->get();
-
-        if ($request->wantsJson()) {
-            return response()->json(['leave_requests' => $leaveRequests]);
-        }
-
-        return view('leave-requests.ps', compact('leaveRequests'));
-    }
-
-    /** The Permanent Secretary's final approve/reject decision. */
-    public function decide(Request $request, LeaveRequest $leaveRequest)
-    {
-        abort_unless($request->user()->isPermanentSecretary(), 403);
-        abort_unless($leaveRequest->isAwaitingPs(), 409);
-
-        $data = $request->validate([
-            'decision' => ['required', 'in:approved,rejected'],
-        ]);
-
         $leaveRequest->update([
             'status' => $data['decision'],
-            'ps_reviewed_by' => $request->user()->id,
-            'ps_reviewed_at' => now(),
+            'hod_relief_required' => $data['hod_relief_required'],
+            'hod_comments' => $data['hod_comments'] ?? null,
+            'hod_reviewed_by' => $request->user()->id,
+            'hod_reviewed_at' => now(),
         ]);
 
         if ($request->wantsJson()) {
@@ -172,14 +232,20 @@ class LeaveRequestController extends Controller
         abort_unless($leaveRequest->user->manager_id === $request->user()->id, 403);
     }
 
+    /** Only the request's own employee can edit/cancel it, and only before the HOD has decided. */
+    private function authorizeOwnerEditable(Request $request, LeaveRequest $leaveRequest): void
+    {
+        abort_unless($leaveRequest->user_id === $request->user()->id, 403);
+        abort_unless($leaveRequest->isAwaitingHod(), 409);
+    }
+
     private function authorizeView(Request $request, LeaveRequest $leaveRequest): void
     {
         $user = $request->user();
 
         abort_unless(
             $leaveRequest->user_id === $user->id
-                || $leaveRequest->user->manager_id === $user->id
-                || $user->isPermanentSecretary(),
+                || $leaveRequest->user->manager_id === $user->id,
             403
         );
     }

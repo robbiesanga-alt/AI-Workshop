@@ -6,7 +6,7 @@
                 <!-- Logo -->
                 <div class="shrink-0 flex items-center">
                     <a href="{{ route('dashboard') }}">
-                        <x-application-logo class="block h-9 w-auto fill-current text-gray-800" />
+                        <x-application-logo class="block h-9 w-auto" />
                     </a>
                 </div>
 
@@ -21,11 +21,6 @@
                     @if (Auth::user()->isManager())
                         <x-nav-link :href="route('leave-requests.team')" :active="request()->routeIs('leave-requests.team')">
                             {{ __('Team Requests') }}
-                        </x-nav-link>
-                    @endif
-                    @if (Auth::user()->isPermanentSecretary())
-                        <x-nav-link :href="route('leave-requests.ps')" :active="request()->routeIs('leave-requests.ps')">
-                            {{ __('PS Approvals') }}
                         </x-nav-link>
                     @endif
                 </div>
@@ -49,6 +44,10 @@
                     <x-slot name="content">
                         <x-dropdown-link :href="route('profile.edit')">
                             {{ __('Profile') }}
+                        </x-dropdown-link>
+
+                        <x-dropdown-link :href="route('user-guide.download')">
+                            {{ __('Download User Guide') }}
                         </x-dropdown-link>
 
                         <!-- Authentication -->
@@ -91,11 +90,6 @@
                     {{ __('Team Requests') }}
                 </x-responsive-nav-link>
             @endif
-            @if (Auth::user()->isPermanentSecretary())
-                <x-responsive-nav-link :href="route('leave-requests.ps')" :active="request()->routeIs('leave-requests.ps')">
-                    {{ __('PS Approvals') }}
-                </x-responsive-nav-link>
-            @endif
         </div>
 
         <!-- Responsive Settings Options -->
@@ -108,6 +102,10 @@
             <div class="mt-3 space-y-1">
                 <x-responsive-nav-link :href="route('profile.edit')">
                     {{ __('Profile') }}
+                </x-responsive-nav-link>
+
+                <x-responsive-nav-link :href="route('user-guide.download')">
+                    {{ __('Download User Guide') }}
                 </x-responsive-nav-link>
 
                 <!-- Authentication -->
